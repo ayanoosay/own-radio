@@ -133,14 +133,14 @@ HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, 
 }
 
 // Starts cmd hidden with stdout on a pipe; returns the process and the pipe's read end.
-bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
+bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read, bool merge_err = false)
 {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = open_nul();
-    const HANDLE p = start_hidden(cmd, nullptr, wr, nul);
+    const HANDLE p = start_hidden(cmd, nullptr, wr, merge_err ? wr : nul);
     CloseHandle(wr);
     if (nul) CloseHandle(nul);
     if (!p) { CloseHandle(rd); return false; }
@@ -150,11 +150,11 @@ bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
 }
 
 // Runs cmd and returns its stdout (and exit code). Gives up after timeout_ms.
-bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* code = nullptr)
+bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* code = nullptr, bool merge_err = false)
 {
     HANDLE proc, rd;
     out.clear();
-    if (!spawn(cmd, proc, rd)) return false;
+    if (!spawn(cmd, proc, rd, merge_err)) return false;
     const ULONGLONG t0 = GetTickCount64();
     char buf[65536];
     for (;;) {
@@ -208,6 +208,43 @@ std::wstring ytdlp_cmd(const std::wstring& args)
 {
     return q(g_tools + L"\\yt-dlp.exe") + L" --no-config --no-warnings --js-runtimes " +
            q(L"deno:" + g_tools + L"\\deno.exe") + L" --ffmpeg-location " + q(g_tools) + youtube_lang_arg() + L" " + args;
+}
+
+// For downloading audio (cache and live stream): retries, timeouts and chunked requests, which is what
+// keeps YouTube from throttling or cutting a long single request. `fallback` also tries other YouTube
+// player clients, used on a retry after a failure.
+std::wstring ytdlp_dl_cmd(const std::wstring& args, bool fallback = false)
+{
+    std::wstring a = L"--retries 10 --fragment-retries 10 --extractor-retries 3 --file-access-retries 5 "
+                     L"--socket-timeout 20 --http-chunk-size 10M ";
+    if (fallback) a += L"--extractor-args " + q(L"youtube:player_client=default,tv") + L" ";
+    return ytdlp_cmd(a + args);
+}
+
+// The last "ERROR:" line yt-dlp printed (for radio.log), or its last line.
+std::string last_error(const std::string& out)
+{
+    std::string best, line;
+    auto take = [&](const std::string& l) {
+        if (l.empty()) return;
+        if (l.rfind("ERROR", 0) == 0 || best.empty() || best.rfind("ERROR", 0) != 0) best = l;
+    };
+    for (char c : out) {
+        if (c == '\n' || c == '\r') { take(line); line.clear(); }
+        else line += c;
+    }
+    take(line);
+    if (best.size() > 300) best.resize(300);
+    return best;
+}
+
+// Errors that usually mean an old yt-dlp (YouTube changed something), not a bad link.
+bool looks_outdated(const std::string& err)
+{
+    for (const char* k : {"HTTP Error 403", "nsig", "Sign in to confirm", "Requested format is not available",
+                          "Unable to extract", "player response", "Precondition check failed", "HTTP Error 400"})
+        if (err.find(k) != std::string::npos) return true;
+    return false;
 }
 
 // ---- downloads ------------------------------------------------------------------------------
@@ -392,7 +429,7 @@ YtTrack track_from(const Json& j)
     return t;
 }
 
-std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr, bool full = false)
+std::vector<YtTrack> list_once(const std::string& url, std::string* name = nullptr, bool full = false)
 {
     std::vector<YtTrack> out;
     std::string json;
@@ -424,13 +461,26 @@ std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr, b
         L("youtube: SoundCloud only gave track numbers for %s; reading each song's name (takes a while for a big set)",
           url.c_str());
         std::string full_name;
-        auto named = list(url, &full_name, true);
+        auto named = list_once(url, &full_name, true);
         if (!named.empty()) {
             if (name && !full_name.empty()) *name = full_name;
             return named;
         }
     }
     return out;
+}
+
+std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr)
+{
+    for (int attempt = 1;; ++attempt) {
+        auto tracks = list_once(url, name);
+        if (!tracks.empty() || attempt >= 3 || g_quit) {
+            if (tracks.empty() && !g_quit) L("youtube: no songs read from %s after %d attempts", url.c_str(), attempt);
+            return tracks;
+        }
+        L("youtube: reading %s came back empty, trying again (attempt %d of 3)", url.c_str(), attempt + 1);
+        for (int i = 0; i < 60 && !g_quit; ++i) Sleep(50);
+    }
 }
 
 // ---- disk cache -----------------------------------------------------------------------------
@@ -551,6 +601,20 @@ std::string next_preload()
     }
 }
 
+std::atomic<bool> g_updated_after_failure{false};
+// YouTube changes often and an old yt-dlp is the usual reason songs stop saving: update it once per
+// session when a song fails with an error that looks like that. Returns true if a new version was installed.
+bool update_ytdlp_once()
+{
+    if (!g_cfg.auto_update || g_updated_after_failure.exchange(true)) return false;
+    L("youtube: a song failed like an old yt-dlp does; updating yt-dlp");
+    std::string out;
+    run(q(g_tools + L"\\yt-dlp.exe") + L" -U", out, 120000, nullptr, true);
+    const bool updated = out.find("Updated yt-dlp") != std::string::npos;
+    L(updated ? "youtube: yt-dlp updated" : "youtube: yt-dlp is already the newest version");
+    return updated;
+}
+
 void cacher()
 {
     for (;;) {
@@ -578,20 +642,49 @@ void cacher()
         struct Done { ~Done() { std::lock_guard<std::mutex> lk(g_mu); g_downloading.clear(); } } done;
         std::wstring have;
         if (yt_cached(id, have)) continue;
-        std::string out;
+        std::string out, err;
         DWORD code = 1;
         const auto t0 = GetTickCount64();
-        run(ytdlp_cmd(L"-f bestaudio/best --no-playlist --no-mtime -o " + q(g_cache + L"\\" + widen(id) + L".%(ext)s") + L" " +
-                      q(widen(yt_page_url(id)))),
-            out, 600000, &code);
+        bool saved = false;
+        for (int attempt = 1; attempt <= 3 && !saved && !g_quit; ++attempt) {
+            if (attempt > 1) {
+                if (looks_outdated(err)) update_ytdlp_once();
+                // wait 2 s, then 5 s, in small steps so quitting the game isn't held up
+                for (int i = 0; i < (attempt == 2 ? 40 : 100) && !g_quit; ++i) Sleep(50);
+                if (g_quit) break;
+                L("youtube: retrying %s (attempt %d of 3)", id.c_str(), attempt);
+            }
+            run(ytdlp_dl_cmd(L"-f " + q(L"bestaudio[ext=m4a]/bestaudio/best") + L" --no-playlist --no-mtime -o " +
+                                 q(g_cache + L"\\" + widen(id) + L".%(ext)s") + L" " + q(widen(yt_page_url(id))),
+                             attempt == 3),
+                out, 600000, &code, true);
+            saved = yt_cached(id, have);
+            if (!saved) {
+                err = last_error(out);
+                L("youtube: attempt %d for %s failed (exit code %lu): %s", attempt, id.c_str(), (unsigned long)code,
+                  err.empty() ? "no message" : err.c_str());
+                // A half-finished file would be taken for a song: remove leftovers of this id.
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW((g_cache + L"\\" + widen(id) + L".*").c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        const std::wstring n = fd.cFileName;
+                        if (n.size() > 5 && (n.compare(n.size() - 5, 5, L".part") == 0 || n.find(L".part-") != std::wstring::npos ||
+                                             n.find(L".ytdl") != std::wstring::npos))
+                            DeleteFileW((g_cache + L"\\" + n).c_str());
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+            }
+        }
         const double secs = (GetTickCount64() - t0) / 1000.0;
-        if (yt_cached(id, have)) {
+        if (saved) {
             L("youtube: saved %s%s in %.1f s (%.1f MiB)", id.c_str(), preload ? " (preload)" : "", secs,
               file_size(have) / 1048576.0);
             prune_cache();
         } else {
-            L("youtube: couldn't save %s%s (yt-dlp exit code %lu after %.1f s)", id.c_str(), preload ? " (preload)" : "",
-              (unsigned long)code, secs);
+            L("youtube: couldn't save %s%s after 3 attempts (%.1f s): %s", id.c_str(), preload ? " (preload)" : "",
+              secs, err.empty() ? "unknown error" : err.c_str());
             if (preload) {   // skip it, or the preload would retry it forever
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_pre.failed.insert(id);   // and after the next song change too
@@ -861,7 +954,7 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
     if (is_page) {
         // yt-dlp downloads the song (the way YouTube accepts) and writes it into ffmpeg.
         if (!CreatePipe(&in_rd, &in_wr, &sa, 1 << 20) ||
-            !start_hidden(ytdlp_cmd(L"-q -f bestaudio/best --no-playlist -o - " + q(widen(input))), nul, in_wr, nul, job)) {
+            !start_hidden(ytdlp_dl_cmd(L"-q -f " + q(L"bestaudio[ext=m4a]/bestaudio/best") + L" --no-playlist -o - " + q(widen(input))), nul, in_wr, nul, job)) {
             cleanup();
             CloseHandle(out_rd);
             if (job) CloseHandle(job);
