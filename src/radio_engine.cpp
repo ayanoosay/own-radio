@@ -273,7 +273,7 @@ struct YtSource : Source {
             if (yt_cached(id, cached)) {
                 input = narrow(cached);
                 is_page = false;
-            } else if (yt_downloading(id) && GetTickCount64() - await_ms < 30000) {
+            } else if (yt_downloading(id) && GetTickCount64() - await_ms < 90000) {
                 return true;
             } else {   // the download stopped (or takes too long): stream it instead
                 input = yt_page_url(id);
@@ -1302,12 +1302,10 @@ void RadioEngine::worker()
                     const auto next_id = order_pos + 1 < order.size() ? (*tracks)[order[order_pos + 1]].id : std::string();
                     ++order_pos;
                     {
-                        // Downloaded or downloading: get the next one ready. Not yet: it streams now, so
-                        // download the next one first and this one after (for its loudness, and next time),
-                        // instead of a second download of it right next to its stream.
-                        std::wstring have;
-                        if (yt_cached(t.id, have) || yt_downloading(t.id)) yt_prefetch({t.id, next_id});
-                        else yt_prefetch({next_id, t.id});
+                        // The song about to play goes first, then the next one. A song that isn't saved yet
+                        // waits for this (retried) download instead of streaming next to a second yt-dlp,
+                        // which is what made songs fail to start; streaming is only the fallback.
+                        yt_prefetch({t.id, next_id});
                     }
                     {
                         // Preload: this source's songs from this one on, in the order they'll play.
