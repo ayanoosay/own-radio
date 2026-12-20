@@ -2589,12 +2589,14 @@ void VISE_CALL on_tick(void*, double dt)
                                  g_cfg.wheel_mode);
     }
 
-    // Radio wheel: add Custom once the name is settled (retries a few times, then gives up). Waits while
-    // game sound is still being hooked: the copied station is built differently with and without it.
-    if (g_cfg.wheel_mode && g_text_state == 2 && g_wheel_fails < 5 && g_game_sound_tries == 0) {
+    // Radio wheel: add Custom once the name is settled (retries every 2 s; after 5 failures every 10 s,
+    // and it never gives up for good: a mission or cutscene can rebuild the game's station list, and giving
+    // up then left Custom gone from the wheel until the game was restarted). Waits while game sound is
+    // still being hooked: the copied station is built differently with and without it.
+    if (g_cfg.wheel_mode && g_text_state == 2 && g_game_sound_tries == 0) {
         g_wheel_retry -= dt;
         if (g_wheel_retry <= 0.0) {
-            g_wheel_retry = 2.0;
+            g_wheel_retry = g_wheel_fails >= 5 ? 10.0 : 2.0;
             fm::wheel_keep_genre(&logf);
             if (!fm::wheel_custom_on_wheel()) {
                 if (fm::wheel_inject(&logf)) {
